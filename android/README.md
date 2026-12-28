@@ -1,25 +1,57 @@
-# Bunloop Inbox for Android
+# Bunloop App Inbox for Android
 
-Add Maven Central to your Gradle repositories.
+Show account alerts, announcements, and workflow updates in a native Kotlin Inbox. The view applies your saved Bunloop design and catches up automatically when the app reconnects.
+
+[Open Bunloop](https://app.bunloop.com/widget#app-inbox) · [Maven Central](https://central.sonatype.com/artifact/com.bunloop/notification-inbox) · [Installation docs](https://app.bunloop.com/docs/notification-inbox#mobile-inbox)
+
+## Install
+
+Add `mavenCentral()` to your Gradle repositories and the dependency to your app module. The SDK supports Android 8.0 or later.
 
 ```kotlin
-implementation("com.bunloop:notification-inbox:0.1.0-beta.3")
+dependencies {
+    implementation("com.bunloop:notification-inbox:0.1.0-beta.4")
+}
 ```
 
-Identify the signed-in contact, then mount the native Inbox view.
+Add `<uses-permission android:name="android.permission.INTERNET" />` to your app manifest.
+
+## Identify and show the Inbox
+
+Copy your public **App ID** from **Widget → App inbox → Installation**. Set up the [identity endpoint](https://app.bunloop.com/docs/notification-inbox#identify) to validate your app’s existing access token.
 
 ```kotlin
-val inbox = BunloopInboxClient(appId = "YOUR_INBOX_APP_ID") { request ->
-    hostBackend.issueAssertion(request)
+import com.bunloop.inbox.BunloopInboxClient
+import com.bunloop.inbox.BunloopInboxView
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+val inbox = BunloopInboxClient(
+    appId = "YOUR_INBOX_APP_ID",
+    identityEndpoint = "https://your-app.example/api/inbox/identify",
+)
+withContext(Dispatchers.IO) {
+    inbox.identify(contactId = contactId, accessToken = appAccessToken)
 }
-withContext(Dispatchers.IO) { inbox.identify(contactId = contactId) }
+
+// Add the native View to your signed-in Activity.
 setContentView(BunloopInboxView(this, inbox))
 ```
 
-You can use `identify(email = verifiedEmail)` instead. Your authenticated backend
-uses the [Inbox identity endpoint](https://app.bunloop.com/docs/notification-inbox#identify).
-Declare Android’s Internet permission. The SDK supports Android 8.0 and newer.
+With Jetpack Compose, add the identified Inbox client to a signed-in composable.
 
-The view subscribes while visible and recovers missed notifications on
-reconnect. Pass an optional route handler to open destinations in your app.
-Remove the view and call `reset()` off the main thread before signing out.
+```kotlin
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.viewinterop.AndroidView
+
+@Composable
+fun InboxScreen(inbox: BunloopInboxClient) {
+    AndroidView(factory = { context -> BunloopInboxView(context, inbox) })
+}
+```
+
+Use `email = verifiedEmail` to identify by verified email. Call `identify` again when your app renews the access token. Remove the view and call `inbox.reset()` off the main thread before signing out.
+
+Pass the optional route handler to open app routes from notifications. Return `true` when the requested route opens.
+
+Pass a `BunloopInboxColorMode` to the view to follow your app’s theme.
