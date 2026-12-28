@@ -89,6 +89,16 @@ private struct Grant: Decodable, Sendable {
         return (formatter.date(from: expiresAt)?.timeIntervalSinceNow ?? 0) > 30
     }
 }
+private struct LiveTicket: Decodable, Sendable {
+    let url: URL
+    let origin: String
+    let expiresAt: Double
+    let transport: String?
+}
+private struct LiveFrame: Decodable {
+    let type: String
+    let leaseExpiresAt: Double?
+}
 private struct ItemResponse: Decodable { let item: InboxItem }
 private struct APIError: Decodable { let error: String; let message: String }
 private struct Empty: Decodable {}
@@ -105,17 +115,40 @@ private final class InboxTransport: NSObject, URLSessionTaskDelegate, Sendable {
     }
 }
 
+public enum InboxRecipient: Equatable, Encodable, Sendable {
+    case contactID(String)
+    case email(String)
+
+    private enum Field: String, CodingKey { case contactId, email }
+    public func encode(to encoder: any Encoder) throws {
+        var value = encoder.container(keyedBy: Field.self)
+        switch self {
+        case .contactID(let id): try value.encode(id, forKey: .contactId)
+        case .email(let email): try value.encode(email, forKey: .email)
+        }
+    }
+}
+
+public struct InboxIdentityRequest: Encodable, Sendable {
+    public let appId: String
+    public let challenge: String
+    public let user: InboxRecipient?
+}
+
 public actor BunloopInboxClient {
-    public typealias IdentityProvider = @Sendable (_ challenge: String) async throws -> String
+    public typealias IdentityProvider = @Sendable (_ request: InboxIdentityRequest) async throws -> String
     private let endpoint: URL
+    private let appID: String
+    private var recipient: InboxRecipient?
     private let identityProvider: IdentityProvider
     private let network: URLSession
     private var grant: Grant?
     private var connecting: Task<Grant, Error>?
     private var resetting: Task<Void, Error>?
     private var closed = false
+    private var watches: [UUID: Task<Void, Never>] = [:]
 
-    public init(apiBase: URL, appID: String, identityProvider: @escaping IdentityProvider) throws {
+    public init(apiBase: URL = URL(string: "https://app.bunloop.com")!, appID: String, identityProvider: @escaping IdentityProvider) throws {
         guard let url = URLComponents(url: apiBase, resolvingAgainstBaseURL: false),
               url.scheme == "https", url.host != nil, url.user == nil, url.password == nil,
               url.path.isEmpty, url.query == nil, url.fragment == nil,
@@ -123,6 +156,7 @@ public actor BunloopInboxClient {
             throw InboxRequestError(status: 0, code: "INVALID_CONFIGURATION", message: "Use an HTTPS API origin and public notification App ID.")
         }
         endpoint = apiBase.appendingPathComponent("api/v1/notifications/mobile/\(appID)/")
+        self.appID = appID
         self.identityProvider = identityProvider
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
@@ -168,7 +202,7 @@ public actor BunloopInboxClient {
             defer { connecting = nil }
             let challenge: Challenge = try await call("bootstrap", method: "POST")
             try requireOpen()
-            let assertion = try await identityProvider(challenge.challenge)
+            let assertion = try await identityProvider(InboxIdentityRequest(appId: appID, challenge: challenge.challenge, user: recipient))
             try requireOpen()
             let next: Grant = try await call("session", method: "POST",
                 body: ["challenge": challenge.challenge, "assertion": assertion], token: grant?.token)
@@ -184,9 +218,136 @@ public actor BunloopInboxClient {
     ) async throws -> T {
         let session = try await connect()
         try requireOpen()
-        let result: T = try await call(operation, method: method, query: query, body: body, token: session.token)
+        do {
+            let result: T = try await call(operation, method: method, query: query, body: body, token: session.token)
+            try requireOpen()
+            return result
+        } catch let error as InboxRequestError where error.status == 401 {
+            try requireOpen()
+            if grant?.token == session.token { grant = nil }
+            let replacement = try await connect()
+            let result: T = try await call(operation, method: method, query: query, body: body, token: replacement.token)
+            try requireOpen()
+            return result
+        }
+    }
+
+    /// Bind the active host login to a recipient before showing the Inbox.
+    public func identify(_ user: InboxRecipient? = nil) async throws {
+        if let user {
+            if (grant != nil || connecting != nil) && user != recipient {
+                throw InboxRequestError(status: 0, code: "IDENTITY_CHANGED", message: "Create an Inbox client for the next sign-in.")
+            }
+            recipient = user
+        }
+        _ = try await connect()
+    }
+
+    /// Cancel the consuming task when the app leaves the foreground.
+    public func watch() throws -> AsyncStream<InboxSummary> {
         try requireOpen()
-        return result
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<InboxSummary>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        watches[id] = Task { await runWatch(continuation) }
+        continuation.onTermination = { @Sendable _ in
+            Task { await self.cancelWatch(id) }
+        }
+        return stream
+    }
+
+    private func cancelWatch(_ id: UUID) {
+        watches.removeValue(forKey: id)?.cancel()
+    }
+
+    private func runWatch(_ output: AsyncStream<InboxSummary>.Continuation) async {
+        defer { output.finish() }
+        var revision = -1
+        var retrySeconds = 1
+        func refresh() async throws {
+            repeat {
+                try Task.checkCancellation()
+                let value = try await summary()
+                if value.revision > revision {
+                    revision = value.revision
+                    output.yield(value)
+                }
+                if value.pending != true { return }
+                try await Task.sleep(for: .milliseconds(150))
+            } while !closed
+        }
+
+        while !closed && !Task.isCancelled {
+            do {
+                let ticket: LiveTicket = try await authenticated("realtime")
+                var request = URLRequest(url: ticket.url)
+                request.setValue(ticket.origin, forHTTPHeaderField: "Origin")
+                let socket = network.webSocketTask(with: request)
+                socket.resume()
+                defer { socket.cancel(with: .goingAway, reason: nil) }
+                try await withTaskCancellationHandler {
+                    if ticket.transport == "apiGateway" {
+                        try await socket.send(.string(#"{"type":"hello"}"#))
+                    }
+                    let deadline = Task {
+                        try await Task.sleep(for: .seconds(10))
+                        socket.cancel(with: .goingAway, reason: nil)
+                    }
+                    defer { deadline.cancel() }
+                    var renewal: Task<Void, Error>?
+                    var heartbeat: Task<Void, Error>?
+                    defer { renewal?.cancel(); heartbeat?.cancel() }
+                    while !Task.isCancelled {
+                        let message = try await socket.receive()
+                        guard case .string(let text) = message,
+                              let frame = try? JSONDecoder().decode(LiveFrame.self, from: Data(text.utf8)) else { continue }
+                        if frame.type == "ready" && renewal == nil {
+                            deadline.cancel()
+                            retrySeconds = 1
+                            let expires = frame.leaseExpiresAt ?? ticket.expiresAt
+                            renewal = Task {
+                                let seconds = max(1, expires / 1000 - Date().timeIntervalSince1970 - 20)
+                                try await Task.sleep(for: .seconds(seconds))
+                                socket.cancel(with: .goingAway, reason: nil)
+                            }
+                            heartbeat = Task {
+                                while !Task.isCancelled {
+                                    try await Task.sleep(for: .seconds(25))
+                                    do {
+                                        let watchdog = Task {
+                                            try await Task.sleep(for: .seconds(10))
+                                            socket.cancel(with: .goingAway, reason: nil)
+                                        }
+                                        socket.sendPing { error in
+                                            watchdog.cancel()
+                                            if error != nil { socket.cancel(with: .goingAway, reason: nil) }
+                                        }
+                                        if ticket.transport == "apiGateway" {
+                                            let ping = #"{"type":"ping","id":"\#(UUID().uuidString.lowercased())"}"#
+                                            try await socket.send(.string(ping))
+                                        }
+                                        // Recover a lost wake-up even while the connection stays open.
+                                        try await refresh()
+                                    } catch {
+                                        socket.cancel(with: .goingAway, reason: nil)
+                                        throw error
+                                    }
+                                }
+                            }
+                            try await refresh()
+                        } else if frame.type == "changed" && renewal != nil {
+                            try await refresh()
+                        }
+                    }
+                } onCancel: {
+                    socket.cancel(with: .goingAway, reason: nil)
+                }
+            } catch {
+                if Task.isCancelled || closed { break }
+                try? await refresh()
+                try? await Task.sleep(for: .seconds(retrySeconds))
+                retrySeconds = min(15, retrySeconds * 2)
+            }
+        }
     }
 
     public func design() async throws -> InboxDesign {
@@ -222,6 +383,8 @@ public actor BunloopInboxClient {
     public func reset() async throws {
         if let resetting { return try await resetting.value }
         closed = true
+        for watch in watches.values { watch.cancel() }
+        watches.removeAll()
         let task = Task<Void, Error> {
             defer { resetting = nil }
             _ = try? await connecting?.value

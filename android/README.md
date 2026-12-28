@@ -1,19 +1,25 @@
-# Bunloop App Inbox for Android
+# Bunloop Inbox for Android
 
-Use `BunloopInboxClient` from the `com.bunloop:notification-inbox` library.
-This client targets Android 8.0 (API 26) or newer. Declare the Internet
-permission. Call the client on a background dispatcher.
+Add Maven Central to your Gradle repositories.
 
 ```kotlin
-val inbox = BunloopInboxClient("https://app.bunloop.com", notificationAppId) { challenge ->
-    hostBackend.issueAssertion(challenge)
-}
-val page = withContext(Dispatchers.IO) { inbox.list() }
+implementation("com.bunloop:notification-inbox:0.1.0-beta.2")
 ```
 
-The methods return JSON with the same fields as the [App Inbox API](https://app.bunloop.com/docs/notification-inbox#headless-api).
-Use `get` for an item, `design` for workspace defaults, `summary` for the
-unread count, `update` to change status and `preferences`/`setPreference`
-for categories. Generate one operation UUID per action and retain it through
-retries. Use the host's own theme and route map. Clear any rendered Inbox and
-await `reset` before switching accounts. Use a new client for the next login.
+Identify the signed-in contact, then mount the native Inbox view.
+
+```kotlin
+val inbox = BunloopInboxClient(appId = "YOUR_INBOX_APP_ID") { request ->
+    hostBackend.issueAssertion(request)
+}
+withContext(Dispatchers.IO) { inbox.identify(contactId = contactId) }
+setContentView(BunloopInboxView(this, inbox))
+```
+
+You can use `identify(email = verifiedEmail)` instead. Your authenticated backend
+uses the [Inbox identity endpoint](https://app.bunloop.com/docs/notification-inbox#identify).
+Declare Android’s Internet permission. The SDK supports Android 8.0 and newer.
+
+The view subscribes while visible and recovers missed notifications on
+reconnect. Pass an optional route handler to open destinations in your app.
+Remove the view and call `reset()` off the main thread before signing out.

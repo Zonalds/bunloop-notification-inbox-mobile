@@ -1,28 +1,18 @@
-# Bunloop App Inbox for Swift
+# Bunloop Inbox for SwiftUI
 
-Add this repository as a Swift Package dependency in Xcode. Select the exact
-version `0.1.0-beta.1` and add the `BunloopInbox` product to your iOS 16 or
-newer app. This beta requires a Bunloop server with the standalone mobile Inbox API.
-Compose its recipient data into your own UIKit or SwiftUI screen.
+Add the [BunloopInbox Swift package](https://github.com/Zonalds/bunloop-notification-inbox-mobile).
+Identify the signed-in contact and show the Inbox.
 
 ```swift
 import BunloopInbox
-import Foundation
 
-let inbox = try BunloopInboxClient(
-    apiBase: URL(string: "https://app.bunloop.com")!,
-    appID: notificationAppID,
-    identityProvider: { challenge in
-        try await hostBackend.issueAssertion(challenge: challenge)
-    }
-)
-let page = try await inbox.list()
+let inbox = try BunloopInboxClient(appID: "YOUR_INBOX_APP_ID") { request in
+    try await hostBackend.issueAssertion(request)
+}
+try await inbox.identify(.contactID(contactID))
+BunloopInboxView(inbox: inbox)
 ```
 
-Use `get` for a detail, `design` for workspace defaults, and `summary` for
-unread state. Reuse the same operation UUID when retrying an update. Use the
-app's authorized route map for action keys and the app's theme or device
-appearance when appropriate. Clear the screen and call `try await inbox.reset()`
-before ending the host login. Create a new client after switching accounts.
-
-The Android client is available under [android](android/README.md).
+Use `.email(verifiedEmail)` to identify by email. Your signed-in backend uses the
+[Inbox identity endpoint](https://app.bunloop.com/docs/notification-inbox#identify).
+The view handles live updates. Remove it and reset the client before signing out.
