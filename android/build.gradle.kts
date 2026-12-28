@@ -1,0 +1,51 @@
+plugins {
+    kotlin("jvm") version "2.0.21"
+    `maven-publish`
+    signing
+}
+
+group = "com.bunloop"
+version = "0.1.0-beta.1"
+
+repositories { mavenCentral() }
+dependencies {
+    compileOnly("org.json:json:20240303")
+}
+kotlin { jvmToolchain(17) }
+java {
+    withSourcesJar()
+    withJavadocJar()
+}
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+    compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_1_8)
+}
+tasks.withType<JavaCompile>().configureEach {
+    options.release.set(8)
+}
+java {
+    sourceCompatibility = JavaVersion.VERSION_1_8
+    targetCompatibility = JavaVersion.VERSION_1_8
+}
+publishing {
+    publications {
+        create<MavenPublication>("inbox") {
+            from(components["java"])
+            pom {
+                name = "Bunloop Notification Inbox"
+                description = "Standalone App Inbox client for Android."
+                url = "https://bunloop.com/"
+                licenses {
+                    license {
+                        name = "Apache License, Version 2.0"
+                        url = "https://www.apache.org/licenses/LICENSE-2.0"
+                    }
+                }
+                developers { developer { id = "bunloop"; name = "Bunloop" } }
+            }
+        }
+    }
+}
+signing {
+    isRequired = providers.gradleProperty("signInboxRelease").isPresent
+    sign(publishing.publications["inbox"])
+}
