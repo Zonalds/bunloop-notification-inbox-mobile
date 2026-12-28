@@ -27,7 +27,6 @@ class InboxRequestException(
  * The identity provider exchanges a challenge through the host's own backend.
  */
 class BunloopInboxClient(
-    apiBase: String = "https://app.bunloop.com",
     private val appId: String,
     private val identityProvider: (request: JSONObject) -> String,
 ) {
@@ -38,13 +37,8 @@ class BunloopInboxClient(
     private val subscriptions = mutableSetOf<LiveSubscription>()
 
     init {
-        val uri = URI(apiBase)
-        require(uri.scheme == "https" && uri.host != null && uri.rawUserInfo == null &&
-            uri.rawPath.isEmpty() && uri.rawQuery == null && uri.rawFragment == null) {
-            "Use an exact HTTPS Bunloop API origin."
-        }
         require(appId.matches(Regex("napp_[a-f0-9]{32}"))) { "Use a public notification App ID." }
-        endpoint = "$apiBase/api/v1/notifications/mobile/$appId/"
+        endpoint = "https://app.bunloop.com/api/v1/notifications/mobile/$appId/"
     }
 
     private fun call(

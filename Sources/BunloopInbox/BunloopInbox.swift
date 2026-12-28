@@ -148,14 +148,11 @@ public actor BunloopInboxClient {
     private var closed = false
     private var watches: [UUID: Task<Void, Never>] = [:]
 
-    public init(apiBase: URL = URL(string: "https://app.bunloop.com")!, appID: String, identityProvider: @escaping IdentityProvider) throws {
-        guard let url = URLComponents(url: apiBase, resolvingAgainstBaseURL: false),
-              url.scheme == "https", url.host != nil, url.user == nil, url.password == nil,
-              url.path.isEmpty, url.query == nil, url.fragment == nil,
-              appID.range(of: #"^napp_[a-f0-9]{32}$"#, options: .regularExpression) != nil else {
-            throw InboxRequestError(status: 0, code: "INVALID_CONFIGURATION", message: "Use an HTTPS API origin and public notification App ID.")
+    public init(appID: String, identityProvider: @escaping IdentityProvider) throws {
+        guard appID.range(of: #"^napp_[a-f0-9]{32}$"#, options: .regularExpression) != nil else {
+            throw InboxRequestError(status: 0, code: "INVALID_CONFIGURATION", message: "Use a public notification App ID.")
         }
-        endpoint = apiBase.appendingPathComponent("api/v1/notifications/mobile/\(appID)/")
+        endpoint = URL(string: "https://app.bunloop.com/api/v1/notifications/mobile/\(appID)/")!
         self.appID = appID
         self.identityProvider = identityProvider
         let config = URLSessionConfiguration.ephemeral

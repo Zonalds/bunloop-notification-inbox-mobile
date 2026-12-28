@@ -3,7 +3,7 @@
 Add Maven Central to your Gradle repositories.
 
 ```kotlin
-implementation("com.bunloop:notification-inbox:0.1.0-beta.2")
+implementation("com.bunloop:notification-inbox:0.1.0-beta.3")
 ```
 
 Identify the signed-in contact, then mount the native Inbox view.

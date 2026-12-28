@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "com.bunloop"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 
 repositories { mavenCentral() }
 dependencies {
