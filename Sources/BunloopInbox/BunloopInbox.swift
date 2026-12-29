@@ -82,6 +82,7 @@ private struct Challenge: Decodable { let challenge: String }
 private struct Grant: Decodable, Sendable {
     let token: String
     let expiresAt: String
+    let contactId: String?
 
     var fresh: Bool {
         let formatter = ISO8601DateFormatter()
@@ -119,20 +120,16 @@ public enum InboxRecipient: Equatable, Encodable, Sendable {
     case contactID(String)
     case email(String)
 
-    private enum Field: String, CodingKey { case contactId, email }
-    public func encode(to encoder: any Encoder) throws {
-        var value = encoder.container(keyedBy: Field.self)
+    fileprivate var payload: [String: String] {
         switch self {
-        case .contactID(let id): try value.encode(id, forKey: .contactId)
-        case .email(let email): try value.encode(email, forKey: .email)
+        case .contactID(let id): return ["contactId": id]
+        case .email(let email): return ["email": email]
         }
     }
-}
 
-private struct InboxIdentityRequest: Encodable, Sendable {
-    let appId: String
-    let challenge: String
-    let user: InboxRecipient
+    public func encode(to encoder: any Encoder) throws {
+        try payload.encode(to: encoder)
+    }
 }
 private struct InboxIdentityProof: Decodable { let assertion: String }
 
@@ -140,8 +137,12 @@ public actor BunloopInboxClient {
     private let endpoint: URL
     private let appID: String
     private var recipient: InboxRecipient?
-    private let identityEndpoint: URL
+    private let identityEndpoint: URL?
+    private let getInboxToken: (@Sendable () async throws -> String)?
     private var accessToken: String?
+    private var inboxToken: String?
+    private var getToken: (@Sendable () async throws -> String)?
+    private var activeContactId: String?
     private let network: URLSession
     private var grant: Grant?
     private var connecting: Task<Grant, Error>?
@@ -149,18 +150,22 @@ public actor BunloopInboxClient {
     private var closed = false
     private var watches: [UUID: Task<Void, Never>] = [:]
 
-    public init(appID: String, identityEndpoint: URL) throws {
+    public init(appID: String, identityEndpoint: URL? = nil,
+        getInboxToken: (@Sendable () async throws -> String)? = nil) throws {
         guard appID.range(of: #"^napp_[a-f0-9]{32}$"#, options: .regularExpression) != nil else {
             throw InboxRequestError(status: 0, code: "INVALID_CONFIGURATION", message: "Use a public notification App ID.")
         }
         endpoint = URL(string: "https://app.bunloop.com/api/v1/notifications/mobile/\(appID)/")!
         self.appID = appID
-        guard let identity = URLComponents(url: identityEndpoint, resolvingAgainstBaseURL: false),
+        if let identityEndpoint {
+            guard let identity = URLComponents(url: identityEndpoint, resolvingAgainstBaseURL: false),
               identity.scheme == "https", identity.host != nil,
               identity.user == nil, identity.password == nil, identity.fragment == nil else {
-            throw InboxRequestError(status: 0, code: "INVALID_CONFIGURATION", message: "Use an HTTPS identity endpoint on your own backend.")
+                throw InboxRequestError(status: 0, code: "INVALID_CONFIGURATION", message: "Use an HTTPS identity endpoint on your own backend.")
+            }
         }
         self.identityEndpoint = identityEndpoint
+        self.getInboxToken = getInboxToken
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.urlCredentialStorage = nil
@@ -197,24 +202,53 @@ public actor BunloopInboxClient {
         }
     }
 
-    private func connect() async throws -> Grant {
+    private func connect(renew: Bool = false) async throws -> Grant {
         try requireOpen()
-        guard let recipient, let accessToken else {
-            throw InboxRequestError(status: 0, code: "IDENTITY_REQUIRED", message: "Identify the signed-in user first.")
-        }
         if let connecting { return try await connecting.value }
-        if let grant, grant.fresh { return grant }
+        if !renew, let grant, grant.fresh { return grant }
         let task = Task<Grant, Error> {
             defer { connecting = nil }
-            let challenge: Challenge = try await call("bootstrap", method: "POST")
+            let payload: [String: Any]
+            let usingToken = accessToken == nil
+            if let recipient, let accessToken, let identityEndpoint {
+                let challenge: Challenge = try await call("bootstrap", method: "POST")
+                try requireOpen()
+                let body: [String: Any] = ["appId": appID, "challenge": challenge.challenge, "user": recipient.payload]
+                let proof: InboxIdentityProof = try await call("identify", method: "POST", body: body, token: accessToken, url: identityEndpoint)
+                payload = ["challenge": challenge.challenge, "assertion": proof.assertion]
+            } else {
+                if inboxToken == nil, let getToken {
+                    let freshToken = try await getToken()
+                    try requireOpen()
+                    inboxToken = freshToken
+                }
+                guard let inboxToken, inboxToken.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil else {
+                    inboxToken = nil
+                    throw InboxRequestError(status: 0, code: "IDENTITY_REQUIRED", message: "Provide a fresh Bunloop Inbox token from your app.")
+                }
+                if let recipient {
+                    payload = ["token": inboxToken, "user": recipient.payload]
+                } else {
+                    payload = ["token": inboxToken]
+                }
+            }
             try requireOpen()
-            let identity = InboxIdentityRequest(appId: appID, challenge: challenge.challenge, user: recipient)
-            let payload = try JSONSerialization.jsonObject(with: JSONEncoder().encode(identity)) as? [String: Any]
-            let proof: InboxIdentityProof = try await call("identify", method: "POST", body: payload, token: accessToken, url: identityEndpoint)
-            try requireOpen()
-            let next: Grant = try await call("session", method: "POST",
-                body: ["challenge": challenge.challenge, "assertion": proof.assertion], token: grant?.token)
+            let next: Grant
+            do {
+                next = try await call("session", method: "POST", body: payload, token: grant?.token)
+            } catch let error as InboxRequestError where error.status == 401 || error.code == "RECIPIENT_MISMATCH" {
+                inboxToken = nil
+                throw error
+            }
+            if usingToken {
+                inboxToken = nil
+                guard let contactId = next.contactId, activeContactId == nil || activeContactId == contactId else {
+                    throw InboxRequestError(status: 0, code: "IDENTITY_CHANGED", message: "Create an Inbox client for the next sign-in.")
+                }
+                activeContactId = contactId
+            }
             grant = next
+            try requireOpen()
             return next
         }
         connecting = task
@@ -232,26 +266,51 @@ public actor BunloopInboxClient {
             return result
         } catch let error as InboxRequestError where error.status == 401 {
             try requireOpen()
-            if grant?.token == session.token { grant = nil }
-            let replacement = try await connect()
+            let replacement = try await connect(renew: grant?.token == session.token)
             let result: T = try await call(operation, method: method, query: query, body: body, token: replacement.token)
             try requireOpen()
             return result
         }
     }
 
-    /// Bind the active host login to a recipient before showing the Inbox.
-    public func identify(_ user: InboxRecipient, accessToken: String) async throws {
+    /// Sign in with a token from your app. Supply getToken for automatic renewal.
+    public func identify(token: String? = nil, getToken: (@Sendable () async throws -> String)? = nil) async throws {
+        _ = try? await connecting?.value
         try requireOpen()
-        guard !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              accessToken.rangeOfCharacter(from: .newlines) == nil else {
-            throw InboxRequestError(status: 0, code: "IDENTITY_REQUIRED", message: "Provide your app’s signed-in access token.")
+        guard recipient == nil else {
+            throw InboxRequestError(status: 0, code: "IDENTITY_CHANGED", message: "Create an Inbox client to change identity methods.")
         }
+        inboxToken = token
+        self.getToken = getToken
+        _ = try await connect(renew: true)
+    }
+
+    /// Identify the recipient using your app’s configured Inbox token provider.
+    public func identify(_ user: InboxRecipient, accessToken: String? = nil) async throws {
+        try requireOpen()
         if let recipient, user != recipient {
             throw InboxRequestError(status: 0, code: "IDENTITY_CHANGED", message: "Create an Inbox client for the next sign-in.")
         }
+        if let accessToken {
+            guard identityEndpoint != nil, inboxToken == nil, getToken == nil, activeContactId == nil else {
+                throw InboxRequestError(status: 0, code: "INVALID_CONFIGURATION", message: "Configure an identity endpoint to use your app’s access token.")
+            }
+            guard !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  accessToken.rangeOfCharacter(from: .newlines) == nil else {
+                throw InboxRequestError(status: 0, code: "IDENTITY_REQUIRED", message: "Provide your app’s signed-in access token.")
+            }
+            self.accessToken = accessToken
+        } else {
+            guard let getInboxToken else {
+                throw InboxRequestError(status: 0, code: "IDENTITY_REQUIRED", message: "Set getInboxToken to connect your app’s signed-in session.")
+            }
+            guard self.accessToken == nil,
+                  recipient != nil || (inboxToken == nil && getToken == nil && activeContactId == nil) else {
+                throw InboxRequestError(status: 0, code: "IDENTITY_CHANGED", message: "Create an Inbox client to change identity methods.")
+            }
+            getToken = getInboxToken
+        }
         recipient = user
-        self.accessToken = accessToken
         _ = try await connect()
     }
 
@@ -396,6 +455,8 @@ public actor BunloopInboxClient {
         if let resetting { return try await resetting.value }
         closed = true
         accessToken = nil
+        inboxToken = nil
+        getToken = nil
         recipient = nil
         for watch in watches.values { watch.cancel() }
         watches.removeAll()

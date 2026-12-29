@@ -24,23 +24,28 @@ class InboxRequestException(
 
 /**
  * A signed-in App Inbox session. Run calls on a background dispatcher.
- * The identity endpoint verifies your app's existing access token.
  */
 class BunloopInboxClient(
     private val appId: String,
-    private val identityEndpoint: String,
+    private val identityEndpoint: String? = null,
+    private val getInboxToken: (() -> String)? = null,
 ) {
     private val endpoint: String
     private var grant: JSONObject? = null
     private var recipient: Pair<String, String>? = null
     private var accessToken: String? = null
+    private var inboxToken: String? = null
+    private var getToken: (() -> String)? = null
+    private var activeContactId: String? = null
     private var closed = false
     private val subscriptions = mutableSetOf<LiveSubscription>()
 
     init {
-        val identity = URI(identityEndpoint)
-        require(identity.scheme == "https" && identity.host != null && identity.rawUserInfo == null && identity.rawFragment == null) {
-            "Use an HTTPS identity endpoint on your own backend."
+        if (identityEndpoint != null) {
+            val identity = URI(identityEndpoint)
+            require(identity.scheme == "https" && identity.host != null && identity.rawUserInfo == null && identity.rawFragment == null) {
+                "Use an HTTPS identity endpoint on your own backend."
+            }
         }
         require(appId.matches(Regex("napp_[a-f0-9]{32}"))) { "Use a public notification App ID." }
         endpoint = "https://app.bunloop.com/api/v1/notifications/mobile/$appId/"
@@ -80,18 +85,43 @@ class BunloopInboxClient(
         }
     }
 
-    private fun connect(): JSONObject {
+    private fun connect(renew: Boolean = false): JSONObject {
         check(!closed) { "Create an Inbox client for the next sign-in." }
-        val user = checkNotNull(recipient) { "Identify the signed-in user first." }
-        val signedInToken = checkNotNull(accessToken) { "Identify the signed-in user first." }
         val previous = grant
-        if (previous != null && Instant.parse(previous.getString("expiresAt")).isAfter(Instant.now().plusSeconds(30))) return previous
-        val challenge = call("bootstrap", method = "POST").getString("challenge")
-        val identity = JSONObject().put("appId", appId).put("challenge", challenge)
-        identity.put("user", JSONObject().put(user.first, user.second))
-        val assertion = call("identify", "POST", signedInToken, identity, identityEndpoint).getString("assertion")
-        val session = call("session", method = "POST", token = previous?.getString("token"),
-            body = JSONObject().put("challenge", challenge).put("assertion", assertion))
+        if (!renew && previous != null && Instant.parse(previous.getString("expiresAt")).isAfter(Instant.now().plusSeconds(30))) return previous
+        val user = recipient
+        val usingToken = accessToken == null
+        val proof = if (usingToken) {
+            val token = inboxToken ?: getToken?.invoke()
+            if (token == null || !token.matches(Regex("[a-f0-9]{64}"))) {
+                inboxToken = null
+                error("Provide a fresh Bunloop Inbox token from your app.")
+            }
+            inboxToken = token
+            JSONObject().put("token", token).apply {
+                if (user != null) put("user", JSONObject().put(user.first, user.second))
+            }
+        } else {
+            val host = checkNotNull(identityEndpoint)
+            val target = checkNotNull(user)
+            val challenge = call("bootstrap", method = "POST").getString("challenge")
+            val identity = JSONObject().put("appId", appId).put("challenge", challenge)
+                .put("user", JSONObject().put(target.first, target.second))
+            val assertion = call("identify", "POST", accessToken, identity, host).getString("assertion")
+            JSONObject().put("challenge", challenge).put("assertion", assertion)
+        }
+        val session = try {
+            call("session", method = "POST", token = previous?.getString("token"), body = proof)
+        } catch (error: InboxRequestException) {
+            if (error.status == 401 || error.code == "RECIPIENT_MISMATCH") inboxToken = null
+            throw error
+        }
+        if (usingToken) {
+            inboxToken = null
+            val contactId = session.getString("contactId")
+            check(activeContactId == null || activeContactId == contactId) { "Create a new Inbox client for the next sign-in." }
+            activeContactId = contactId
+        }
         grant = session
         return session
     }
@@ -102,8 +132,7 @@ class BunloopInboxClient(
             call(operation, method, token, body)
         } catch (error: InboxRequestException) {
             if (error.status != 401) throw error
-            grant = null
-            call(operation, method, connect().getString("token"), body)
+            call(operation, method, connect(renew = true).getString("token"), body)
         }
     }
 
@@ -114,15 +143,34 @@ class BunloopInboxClient(
         return if (encoded.isEmpty()) operation else "$operation?$encoded"
     }
 
-    @Synchronized fun identify(contactId: String? = null, email: String? = null, accessToken: String) {
+    @Synchronized fun identify(token: String? = null, getToken: (() -> String)? = null) {
+        check(recipient == null) { "Create a new Inbox client to change identity methods." }
+        inboxToken = token
+        this.getToken = getToken
+        connect(renew = true)
+    }
+
+    /** Identify an account using the token provider configured for the signed-in app. */
+    @Synchronized fun identify(contactId: String? = null, email: String? = null, accessToken: String? = null) {
         require((contactId == null) != (email == null)) { "Supply a contact ID or email." }
-        require(accessToken.isNotBlank() && !accessToken.contains('\n') && !accessToken.contains('\r')) {
-            "Provide your app’s signed-in access token."
-        }
         val next = contactId?.let { "contactId" to it } ?: ("email" to email!!.lowercase())
         check(recipient == null || next == recipient) { "Create a new Inbox client for the next sign-in." }
+        if (accessToken == null) {
+            val provider = checkNotNull(getInboxToken) { "Set getInboxToken to connect your app’s signed-in session." }
+            check(this.accessToken == null && (recipient != null || (inboxToken == null && getToken == null && activeContactId == null))) {
+                "Create a new Inbox client to change identity methods."
+            }
+            getToken = provider
+        } else {
+            check(identityEndpoint != null && inboxToken == null && getToken == null && activeContactId == null) {
+                "Configure an identity endpoint to use your app’s access token."
+            }
+            require(accessToken.isNotBlank() && !accessToken.contains('\n') && !accessToken.contains('\r')) {
+                "Provide your app’s signed-in access token."
+            }
+            this.accessToken = accessToken
+        }
         recipient = next
-        this.accessToken = accessToken
         connect()
     }
 
@@ -272,6 +320,8 @@ class BunloopInboxClient(
     @Synchronized fun reset() {
         closed = true
         accessToken = null
+        inboxToken = null
+        getToken = null
         recipient = null
         subscriptions.toList().forEach { it.close() }
         grant?.let { call("inboxReset", "POST", it.getString("token")) }
