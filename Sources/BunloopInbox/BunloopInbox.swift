@@ -148,6 +148,7 @@ public actor BunloopInboxClient {
     private var connecting: Task<Grant, Error>?
     private var resetting: Task<Void, Error>?
     private var closed = false
+    private let inAppLease = UUID().uuidString.lowercased()
     private var watches: [UUID: Task<Void, Never>] = [:]
 
     public init(appID: String, identityEndpoint: URL? = nil,
@@ -316,10 +317,14 @@ public actor BunloopInboxClient {
 
     /// Cancel the consuming task when the app leaves the foreground.
     public func watch() throws -> AsyncStream<InboxSummary> {
+        try watch(includeWakeups: false)
+    }
+
+    func watch(includeWakeups: Bool) throws -> AsyncStream<InboxSummary> {
         try requireOpen()
         let id = UUID()
         let (stream, continuation) = AsyncStream<InboxSummary>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        watches[id] = Task { await runWatch(continuation) }
+        watches[id] = Task { await runWatch(continuation, includeWakeups: includeWakeups) }
         continuation.onTermination = { @Sendable _ in
             Task { await self.cancelWatch(id) }
         }
@@ -330,7 +335,7 @@ public actor BunloopInboxClient {
         watches.removeValue(forKey: id)?.cancel()
     }
 
-    private func runWatch(_ output: AsyncStream<InboxSummary>.Continuation) async {
+    private func runWatch(_ output: AsyncStream<InboxSummary>.Continuation, includeWakeups: Bool) async {
         defer { output.finish() }
         var revision = -1
         var retrySeconds = 1
@@ -338,7 +343,7 @@ public actor BunloopInboxClient {
             repeat {
                 try Task.checkCancellation()
                 let value = try await summary()
-                if value.revision > revision {
+                if includeWakeups || value.revision > revision {
                     revision = value.revision
                     output.yield(value)
                 }
@@ -419,6 +424,17 @@ public actor BunloopInboxClient {
                 retrySeconds = min(15, retrySeconds * 2)
             }
         }
+    }
+
+    func claimInApp() async throws -> InAppMessage? {
+        struct Response: Decodable { let message: InAppMessage? }
+        let response: Response = try await authenticated("inApp", method: "POST", body: ["leaseId": inAppLease])
+        return response.message
+    }
+
+    func recordInApp(_ id: String, event: String) async throws {
+        let _: Empty = try await authenticated("inAppEvents", method: "POST",
+            body: ["leaseId": inAppLease, "id": id, "event": event])
     }
 
     public func design() async throws -> InboxDesign {

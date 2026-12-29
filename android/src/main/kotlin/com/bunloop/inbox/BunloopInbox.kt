@@ -38,6 +38,7 @@ class BunloopInboxClient(
     private var getToken: (() -> String)? = null
     private var activeContactId: String? = null
     private var closed = false
+    private val inAppLease = UUID.randomUUID().toString()
     private val subscriptions = mutableSetOf<LiveSubscription>()
 
     init {
@@ -176,14 +177,18 @@ class BunloopInboxClient(
 
     /** Listener callbacks run on a background thread. Close when the app backgrounds. */
     @Synchronized fun watch(listener: (JSONObject) -> Unit): AutoCloseable {
+        return watch(false, listener)
+    }
+
+    @Synchronized internal fun watch(includeWakeups: Boolean, listener: (JSONObject) -> Unit): AutoCloseable {
         check(!closed) { "Create an Inbox client for the next sign-in." }
-        val subscription = LiveSubscription(listener)
+        val subscription = LiveSubscription(includeWakeups, listener)
         subscriptions.add(subscription)
         subscription.start()
         return subscription
     }
 
-    private inner class LiveSubscription(private val listener: (JSONObject) -> Unit) : AutoCloseable {
+    private inner class LiveSubscription(private val includeWakeups: Boolean, private val listener: (JSONObject) -> Unit) : AutoCloseable {
         private val stopped = AtomicBoolean()
         private val executor = Executors.newSingleThreadScheduledExecutor()
         private val client = OkHttpClient.Builder()
@@ -220,7 +225,7 @@ class BunloopInboxClient(
             pending?.cancel(false)
             val value = try { summary() } catch (_: Exception) { return }
             val next = value.getLong("revision")
-            if (!stopped.get() && next > revision) {
+            if (!stopped.get() && (includeWakeups || next > revision)) {
                 revision = next
                 runCatching { listener(value) }
             }
@@ -296,6 +301,13 @@ class BunloopInboxClient(
             client.connectionPool.evictAll()
             synchronized(this@BunloopInboxClient) { subscriptions.remove(this) }
         }
+    }
+
+    @Synchronized internal fun claimInApp(): JSONObject? =
+        request("inApp", "POST", JSONObject().put("leaseId", inAppLease)).optJSONObject("message")
+
+    @Synchronized internal fun recordInApp(id: String, event: String) {
+        request("inAppEvents", "POST", JSONObject().put("id", id).put("event", event).put("leaseId", inAppLease))
     }
 
     @Synchronized fun design(): JSONObject = request("design")

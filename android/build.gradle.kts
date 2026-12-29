@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "com.bunloop"
-version = "0.1.0-beta.5"
+version = "0.1.0-beta.6"
 
 repositories { mavenCentral() }
 dependencies {
@@ -34,7 +34,7 @@ publishing {
             from(components["java"])
             pom {
                 name = "Bunloop Notification Inbox"
-                description = "Standalone App Inbox client for Android."
+                description = "App Inbox and in-app messages for Android."
                 url = "https://bunloop.com/"
                 licenses {
                     license {
